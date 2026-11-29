@@ -11,6 +11,7 @@ provenance identifiers and hashes and must be preserved byte for byte.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, Self
 
@@ -211,3 +212,239 @@ class LineageIntegrityError(RetrievalError):
         summary = "; ".join(f"{e.kind.value} {list(e.document_ids)}" for e in errors[:5])
         super().__init__(f"{len(errors)} lineage error(s): {summary}")
         self.errors = errors
+
+
+# ---------------------------------------------------- read transactions (P1 step 4)
+
+
+class CleanupOutcome(StrEnum):
+    """How a snapshot connection left the snapshot (see veritas.retrieval.transaction)."""
+
+    RELEASED = "released"  # verified clean; ordinary check-in, confirmed by a checkin event
+    RELEASED_BY_POOL = "released_by_pool"  # verified clean; the pool closed it (close event)
+    CHECKIN_UNCONFIRMED = "checkin_unconfirmed"  # verified clean; check-in not confirmed
+    DETACHED = "detached"  # removed from its pool record before any check-in
+    HELD = "held"  # never returned; held for the life of the process
+    INVALIDATION_UNCONFIRMED = "invalidation_unconfirmed"  # invalidated outside cleanup
+    UNSAFE = "unsafe"  # could not be detached or held
+
+
+class DriverOwner(StrEnum):
+    POOL = "pool"  # returned through an ordinary check-in; never observed afterwards
+    CLEANUP = "cleanup"  # no pool record references it; cleanup is the only holder
+    CHECKED_OUT_HELD = "checked_out_held"  # only a held, never-returned record references it
+    CHECKED_OUT_UNHELD = "checked_out_unheld"  # only a checked-out record cleanup could not hold
+    UNKNOWN = "unknown"  # a returned record may still reference it
+
+
+class DriverState(StrEnum):
+    POOL_MANAGED = "pool_managed"
+    NOT_OBSERVED = "not_observed"
+    CLOSED = "closed"
+    OPEN_ORPHAN = "open_orphan"
+    UNKNOWN_ORPHAN = "unknown_orphan"
+    OPEN_HELD = "open_held"
+    UNKNOWN_HELD = "unknown_held"
+    OPEN_UNHELD = "open_unheld"
+    UNKNOWN_UNHELD = "unknown_unheld"
+
+
+# Which driver states each owner can report. driver_closed is True exactly for CLOSED,
+# False for the OPEN_* states, and None otherwise (not observed, or the probe failed).
+OWNER_STATES: dict[DriverOwner, frozenset[DriverState]] = {
+    DriverOwner.POOL: frozenset({DriverState.POOL_MANAGED}),
+    DriverOwner.UNKNOWN: frozenset({DriverState.NOT_OBSERVED}),
+    DriverOwner.CLEANUP: frozenset(
+        {DriverState.CLOSED, DriverState.OPEN_ORPHAN, DriverState.UNKNOWN_ORPHAN}
+    ),
+    DriverOwner.CHECKED_OUT_HELD: frozenset(
+        {DriverState.CLOSED, DriverState.OPEN_HELD, DriverState.UNKNOWN_HELD}
+    ),
+    DriverOwner.CHECKED_OUT_UNHELD: frozenset(
+        {DriverState.CLOSED, DriverState.OPEN_UNHELD, DriverState.UNKNOWN_UNHELD}
+    ),
+}
+_OPEN_STATES = frozenset({DriverState.OPEN_ORPHAN, DriverState.OPEN_HELD, DriverState.OPEN_UNHELD})
+
+
+class PoolSafetyBasis(StrEnum):
+    VERIFIED_BEFORE_CHECKIN = "verified_before_checkin"
+    RECORD_CLEARED = "record_cleared"
+    HELD_OUT_OF_POOL = "held_out_of_pool"
+    NONE = "none"
+
+
+class Mitigation(StrEnum):
+    NONE = "none"
+    IDLE_RECORDS_CLOSED = "idle_records_closed"  # best effort only, never proof of closure
+    FAILED = "failed"
+
+
+class UnavailableReason(StrEnum):
+    POISONED = "poisoned"
+    NOT_GUARDED_EXHAUSTED = "not_guarded_exhausted"
+    DUPLICATE_GUARD = "duplicate_guard"
+    CHECKOUT_FAILED = "checkout_failed"
+    MARKER_ARM_FAILED = "marker_arm_failed"
+    DATABASE_LOCKED = "database_locked"
+
+
+Verification = Literal["verified", "unverified"]
+
+
+@dataclass(frozen=True)
+class PreReleaseState:
+    """Observed while cleanup still owned the driver; None means the observation failed."""
+
+    verified_clean: bool
+    transaction_open: bool | None
+    query_only: int | None
+    busy_timeout: int | None
+
+    @classmethod
+    def unobserved(cls) -> PreReleaseState:
+        return cls(False, None, None, None)
+
+
+@dataclass(frozen=True)
+class CleanupReport:
+    outcome: CleanupOutcome
+    pool_safe: bool
+    pool_safety_basis: PoolSafetyBasis
+    checkin_confirmed: bool | None
+    driver_identity: str
+    driver_owner: DriverOwner
+    driver_closed: bool | None  # observed only while cleanup exclusively owned the driver
+    driver_state: DriverState
+    orphaned_driver: str | None
+    pre_release: PreReleaseState
+    snapshot_transaction_open: bool | None
+    mitigation: Mitigation
+    marker: Literal["cleared", "armed", "re_armed", "absent"]
+    release_evidence: tuple[str, ...]  # pool events of this release attempt, this thread only
+    slot_may_leak: bool
+    closed_by: Literal["cleanup", "pool", "pool_detached_close"] | None
+    errors: tuple[BaseException, ...]  # traceback frames cleared (F1)
+    error_descriptions: tuple[str, ...]
+    checkout_guard: Literal["verified"] = "verified"
+
+    def __post_init__(self) -> None:
+        """Owner, state and observed closure must agree; a report never claims more."""
+        if self.driver_state not in OWNER_STATES[self.driver_owner]:
+            raise ValueError(
+                f"driver_state {self.driver_state.value} is impossible for owner "
+                f"{self.driver_owner.value}"
+            )
+        expected = (
+            True
+            if self.driver_state is DriverState.CLOSED
+            else False
+            if self.driver_state in _OPEN_STATES
+            else None
+        )
+        if self.driver_closed is not expected:
+            raise ValueError(
+                f"driver_closed={self.driver_closed} contradicts {self.driver_state.value}"
+            )
+
+    def summary(self) -> str:
+        s = (
+            f"snapshot cleanup: outcome={self.outcome.value} pool_safe={self.pool_safe} "
+            f"basis={self.pool_safety_basis.value} checkin_confirmed={self.checkin_confirmed} "
+            f"driver={self.driver_identity} owner={self.driver_owner.value} "
+            f"driver_closed={self.driver_closed} driver_state={self.driver_state.value} "
+            f"orphaned_driver={self.orphaned_driver} "
+            f"snapshot_transaction_open={self.snapshot_transaction_open} "
+            f"mitigation={self.mitigation.value} marker={self.marker} "
+            f"evidence={list(self.release_evidence)} slot_may_leak={self.slot_may_leak}"
+        )
+        if self.marker == "re_armed":
+            s += "; marker re-armed after the release attempt (earlier checkouts not prevented)"
+        if not self.pool_safe:
+            s += "; connection-pool safety NOT established; recover the engine"
+        return s
+
+
+@dataclass(frozen=True)
+class PoisonRecord:
+    """Why an engine refuses snapshots. Identity strings only (F1): no pool, connection or
+    driver objects, so the record never keeps an engine or driver alive."""
+
+    reason: CleanupOutcome
+    poisoned_pool_identity: str
+    driver_identity: str
+    driver_closure: Verification
+    summary: str
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    previous_pool_identity: str
+    new_pool_identity: str
+    poison_reason: CleanupOutcome  # the first poison event
+    new_pool_isolated: bool  # the old driver cannot be handed out by the new pool
+    driver_closure: Verification  # verified only if every cleared poison's driver was verified
+    read_lock_release: Verification
+    outstanding_old_pool_connections: Literal["unknown"]
+    checks: tuple[str, ...]
+    poisons_cleared: tuple[PoisonRecord, ...] = ()  # every poison event this recovery cleared
+
+
+class SnapshotUnavailable(RetrievalError):
+    """No snapshot could be started. The original exception, if any, is ``__cause__``; its
+    traceback frames are cleared so nothing retains the failed checkout."""
+
+    def __init__(
+        self,
+        reason: UnavailableReason,
+        detail: str,
+        *,
+        attempts: int = 0,
+        verdicts: tuple[str, ...] = (),
+        cause_chain: tuple[str, ...] = (),
+        quarantine_rejected: bool | None = None,
+        sqlalchemy_retry_exhausted: bool = False,
+        mitigation: Mitigation = Mitigation.NONE,
+        poison: PoisonRecord | None = None,
+    ) -> None:
+        super().__init__(f"{reason.value}: {detail}")
+        self.reason = reason
+        self.detail = detail
+        self.attempts = attempts
+        self.verdicts = verdicts
+        self.cause_chain = cause_chain
+        self.quarantine_rejected = quarantine_rejected
+        self.sqlalchemy_retry_exhausted = sqlalchemy_retry_exhausted
+        self.mitigation = mitigation
+        self.poison = poison
+
+
+class SnapshotCleanupError(RetrievalError):
+    """Cleanup needed attention and there was no primary exception to attach it to."""
+
+    def __init__(self, report: CleanupReport) -> None:
+        super().__init__(report.summary())
+        self.report = report
+
+    @property
+    def outcome(self) -> CleanupOutcome:
+        return self.report.outcome
+
+    @property
+    def pool_safe(self) -> bool:
+        return self.report.pool_safe
+
+
+class CleanupStateMismatch(RetrievalError):
+    """The connection state observed before release differs from the original."""
+
+
+class SchemaVersionError(RetrievalError):
+    def __init__(self, found: int, expected: int) -> None:
+        super().__init__(f"database schema version {found}, expected {expected}")
+        self.found = found
+        self.expected = expected
+
+
+class RecoveryError(RetrievalError):
+    """recover_engine() was called on an engine that is not poisoned, or concurrently."""
