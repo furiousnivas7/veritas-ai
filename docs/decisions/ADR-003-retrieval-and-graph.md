@@ -77,6 +77,68 @@
 
 Read-only guarantees: Git runs with `--no-optional-locks`; no bytecode is written; SQLite probes use an in-memory database; the model check parses and validates the manifest once (exact file list and order, no duplicates, sizes and totals, checksum and hub-ID formats) and reports any manifest or cache problem as FAIL. Memory only warns (total below the 16 GiB reference, or under 2 GiB available); the download estimate comes from the pinned spec. `fetch_models.py` fails closed when the hub gives no size or no content identity for a file, and replaces the manifest atomically.
 
+## P1 record (corpus snapshot)
+
+P1 implements the corpus snapshot behind D3–D5, D16, D18 and D21. Steps 1–4 are committed (D2 `active_run_ids()`; contracts, canonical JSON and render-1; lineage and heads; the guarded read transaction). This section records render-1 as amended before its first implementation and the step 5 decisions.
+
+### Render-1 (amended, frozen)
+
+Render-1 is the v3 §5 rendering **as amended before it was first implemented**. It supersedes the v3 §5 claim rule for negation and fixes the separator, heading, period and quote-evidence rules below. No render-1 hash was ever stored before the amendment, so no data is affected.
+
+| Item | Rendered text |
+|---|---|
+| claim | `{subject} \| {predicate, "_" → " "} \| {object}`, then ` \| negated` if negated (on **every** claim, booleans included: M2 stores the raw value with a separate `negated` flag), then ` \| {modality}` unless `unknown`, then ` \| {valid_from or ""}..{valid_to or ""}` if either is set; then `\n` and the quote-role evidence quotes joined by `\n`, ordered by `(evidence.position, evidence_id)` |
+| claim object | Quantity with currency → `{currency} {format(value, "f")}`; with unit → `{format(value, "f")} {unit}`; neither → `format(value, "f")`; bool → `true` / `false` (the stored value); text and dates unchanged |
+| text span | `span.text + "\n" + " > ".join(heading_path)`: heading path only for every format, XLSX included (R4: retrieval context, never evidence); the separator is kept even when the path is empty; `heading_context_in_span_text` must be true |
+| table row | `unit.context + "\n" + unit.text` from M2 `plan_sources()` (sheet context kept); the separator is kept even when the context is empty |
+
+* **Not renderable** (integrity check I8): a Quantity with both currency and unit; a claim without quote-role evidence. Text that is not valid UTF-8 is I1.
+* `content_sha256 = sha256(canonical_json({"renderer_version": "render-1", "text": text}))`, with canonical JSON = sorted keys, `(",", ":")` separators, `ensure_ascii=False`, no NaN, strict UTF-8. Nothing else (no span IDs, no header metadata) is hashed.
+* **Frozen from the P1 commit on.** Any change to any output byte requires `RENDERER_VERSION = "render-2"`, which changes every content hash, every C6 tuple and signature, and the `index_fingerprint` (forcing a full rebuild). Golden tests guard against drift.
+
+### Corpus snapshot (step 5)
+
+`build_snapshot(engine, config, *, strict=False) -> CorpusSnapshot` (`retrieval/corpus.py`):
+
+1. **One read transaction (D21).** Every read goes through `read_transaction()`'s session factory, bound to its single connection between one `BEGIN DEFERRED` and its `COMMIT`. The snapshot object is constructed only after the transaction has been released cleanly; a cleanup failure raises (`SnapshotCleanupError`) and the built content is discarded. Any exception or `BaseException` during the build goes through the same cleanup.
+2. **Phases:** documents → runs (`active_run_ids()`, D2, for every document) → lineage (stored-row checks, then `validate_lineages()`) → heads (`select_heads()`) → items → signature.
+3. **Items (D4, D5).** Text spans and table rows come from M2 `plan_sources()` unchanged (header policy from the configuration); claims from `load_claims(document, active_run)`. Items are built for the head and for superseded candidates (`is_head` set accordingly); pending versions contribute none.
+
+| Kind | `item_id` | `run_id` | `span_ids` |
+|---|---|---|---|
+| claim | `claims.claim_id` | the active run | spans of the quote-role evidence, in render order |
+| text_span | `document_spans.span_id` | `""` | the span itself |
+| table_row | `row:<document_id>:<table_ref>:r<table_row>` | `""` | the cell spans in column order, with `header_span_ids` aligned (None where there is no header) and the table's `header_status` |
+
+4. **C6 signature.** `sha256(canonical_json([[item_kind, item_id, document_id, run_id, content_sha256], …]))`, sorted by `(item_kind, item_id)`. The configuration is recorded in `snapshot.config`, never in the signature. A duplicate `(item_kind, item_id)` raises `CorpusIntegrityError` (with `duplicate_keys`, empty `errors`) in **either** mode; no partial or de-duplicated snapshot is ever returned. Duplicates are unreachable through storage: claim and span IDs are primary keys and row IDs contain the document ID.
+5. **Integrity checks (fail closed).** A failure on any candidate version excludes its whole lineage; one `IntegrityRecord` is written per failure and its `lineage_document_ids` are exactly the documents it excludes.
+
+| Id | Kind | Condition |
+|---|---|---|
+| I1 | `invalid_record` | a stored document row M1 never writes (status or format outside the M1 enums, non-integer version, empty filename, non-text supersedes); a span, claim or evidence row the M1/M2 loaders cannot map (pydantic, JSON, enum or `Decimal` errors); text that is not UTF-8; an eligible run whose `started_at` is not a stored timestamp |
+| I2 | `span_version_mismatch` | `span.document_version` ≠ the document's version |
+| I3 | `malformed_table_location` | a located `TABLE_CELL` without `table_ref`, `table_row` or `table_col` (checked before `plan_sources()`) |
+| I4 | `duplicate_table_cell` | two cells at the same `(table_ref, table_row, table_col)` in a document |
+| I5 | `claim_document_mismatch` | the claim's stored document, or an evidence item's document or version, differs from the run's document |
+| I6 | `evidence_outside_document` | an evidence span is not one of that document's spans |
+| I7 | `row_cells_inconsistent` | a row unit's cells do not share one document, table and row |
+| I8 | `unrenderable_claim` | see render-1 |
+| I9 | `run_incomplete` | `stats_json.claims_accepted` missing, not a non-bool integer ≥ 0, or ≠ the run's claim count |
+
+6. **Exclusion scope of stored-row failures (D3, D18).** A malformed row that **could be a candidate** (status `parsed` or unknown, with an active run), a row whose lineage structure is invalid, and a candidate with an unreliable run timestamp exclude their whole group: the closure of `supersedes` links and shared filenames that lineage validation uses. A malformed row that **can never be a candidate** (no active run, so D3 never makes it the head) is excluded on its own, after its structure has been validated with the rest of the chain; it never suppresses a valid previous version. Pending versions (no eligible run) are not integrity-checked.
+7. **Run timestamps.** `active_run_ids()` orders runs by the stored `started_at` in SQL and never raises on a corrupt value: with NUMERIC affinity, `'20260101'` is stored as an integer and sorts before every real timestamp, so the wrong run would be selected silently. The snapshot therefore requires every eligible run of a potential candidate to have a `started_at` in the stored `YYYY-MM-DD HH:MM:SS.ffffff` form (a real date), otherwise I1 for that lineage. M2's `latest_run_id()` is unchanged and keeps this behaviour.
+8. **Strict mode.** Lineage errors are raised first (`LineageIntegrityError`, before any item is built); then every integrity failure together (`CorpusIntegrityError`). Both lists are deterministically ordered.
+9. **Diagnostics.** `lineage_errors`, `integrity_errors`, `pending_extraction` and `excluded_document_ids`. Excluded documents appear only there, never in `documents` or `pending_extraction`.
+
+### P1 known limitations and residual risks
+
+* **Re-parses before fe5884d:** a re-parse could have left only some of a document's spans while the status stayed `parsed`. `spans == elements_extracted + table_cells_extracted` is not enforced (`seed_document` stores counts of 0). Data written after fe5884d is atomic.
+* **Partial evidence before fe5884d:** a claim missing some of its evidence goes undetected while at least one quote survives.
+* **Spans M2 does not plan** are not items: spans without a location (counted by M2 as `skipped_missing_provenance` and recorded per span in `missing_provenance`), blank text, headings and titles. This is M2 `plan_sources()` behaviour, used unchanged. Their count is not in the snapshot diagnostics, because that would change the approved snapshot contract.
+* **A row with an empty filename and no `supersedes` link** cannot be connected to its former lineage, so only that row is excluded.
+* **Whole-snapshot aborts.** Database errors (locking, I/O, a malformed file) and programming errors raise instead of being reported as corrupt data; no snapshot is returned. Stored-data failures are always lineage-scoped.
+* **Snapshot cost (A2')** is not measured yet; eligibility filtering and the timing harness are later P1 steps.
+
 ## Open assumptions (resolved by tests or measurements, not decisions)
 
 | Id | Assumption | Where it is resolved |

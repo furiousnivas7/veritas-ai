@@ -9,12 +9,19 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
 
-from veritas.core.contracts import DocumentFormat, DocumentStatus
-from veritas.core.db import make_engine
+from veritas.core.contracts import DocumentFormat, DocumentSpan, DocumentStatus
+from veritas.core.db import DocumentRow, make_engine
+from veritas.extraction.repository import save_run
+from veritas.extraction.service import ExtractionRun, ExtractionService
+from veritas.llm.mock_provider import MockProvider
+from veritas.parsing.repository import save_parse
+from veritas.parsing.service import ParsedDocument, ParseReport
 from veritas.retrieval.lineage import DocumentRecord
 
 # document_id, filename, version, supersedes, status
@@ -61,3 +68,72 @@ def raw_corpus(db: Path, docs: Sequence[Doc], runs: Sequence[Run] = ()) -> Engin
     finally:
         con.close()
     return engine
+
+
+# ------------------------------------------------- P1 step 5: snapshot corpora
+
+
+def add_version(
+    sessions: sessionmaker[Session],
+    doc_id: str,
+    filename: str,
+    version: int,
+    spans: Sequence[DocumentSpan],
+    *,
+    supersedes: str | None = None,
+    fmt: DocumentFormat = DocumentFormat.PDF,
+    parse: bool = True,
+) -> None:
+    """Register a document version as M1 does (linear chain) and, unless ``parse=False``,
+    store its spans with save_parse (status ``parsed``). Span versions follow ``version``."""
+    with sessions.begin() as s:
+        s.add(
+            DocumentRow(
+                document_id=doc_id,
+                filename=filename,
+                format=fmt.value,
+                mime_type="application/x-test",
+                sha256=doc_id.removeprefix("DOC-").rjust(64, "0"),
+                size_bytes=1,
+                version=version,
+                supersedes=supersedes,
+                status="registered",
+                error=None,
+                storage_path="/dev/null",
+                registered_at=datetime(2026, 1, 1, tzinfo=UTC),
+                parse_report=None,
+            )
+        )
+    if not parse:
+        return
+    report = ParseReport(
+        document_id=doc_id,
+        filename=filename,
+        format=fmt,
+        sha256="0" * 64,
+        status=DocumentStatus.PARSED,
+        parser="test",
+    )
+    versioned = [s.model_copy(update={"document_version": version}) for s in spans]
+    save_parse(sessions, ParsedDocument(report=report, spans=versioned))
+
+
+def extract(sessions: sessionmaker[Session], doc_id: str, reply: str) -> ExtractionRun:
+    """One real M2 extraction run (mock model answering ``reply`` to every batch),
+    persisted with save_run."""
+    provider = MockProvider(responder=lambda _request: reply)
+    run = ExtractionService(provider, sessions).extract_document(doc_id)
+    save_run(sessions, run)
+    return run
+
+
+def raw_sql(db: Path, *statements: tuple[str, tuple[object, ...]]) -> None:
+    """Raw writes with foreign keys off: corruptions M1/M2 never produce."""
+    con = sqlite3.connect(db)
+    try:
+        con.execute("PRAGMA foreign_keys=OFF")
+        for sql, params in statements:
+            con.execute(sql, params)
+        con.commit()
+    finally:
+        con.close()

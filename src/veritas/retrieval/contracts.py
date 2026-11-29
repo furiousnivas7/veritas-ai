@@ -1,8 +1,8 @@
-"""Milestone 3 retrieval contracts (ADR-003), P1 steps 2-3.
+"""Milestone 3 retrieval contracts (ADR-003), P1 steps 2-5.
 
 Contains the item kinds, the C6 corpus-signature record, the render configuration, the
-lineage diagnostics, the snapshot document reference and the retrieval error types. Corpus
-and snapshot contracts arrive with the steps that use them. M1/M2 contracts
+lineage diagnostics, the snapshot document reference, the read-transaction cleanup records,
+the corpus snapshot and its diagnostics, and the retrieval error types. M1/M2 contracts
 (``veritas.core.contracts``) are reused, never redefined.
 
 Unlike the M1/M2 base model, these models never strip whitespace: signature fields are
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from veritas.core.contracts import DocumentFormat
+from veritas.core.contracts import DocumentFormat, Modality
 
 if TYPE_CHECKING:
     from veritas.core.config import Settings
@@ -448,3 +448,205 @@ class SchemaVersionError(RetrievalError):
 
 class RecoveryError(RetrievalError):
     """recover_engine() was called on an engine that is not poisoned, or concurrently."""
+
+
+# ------------------------------------------------------- corpus snapshot (P1 step 5)
+
+
+def _sorted_unique(values: tuple[str, ...]) -> bool:
+    return list(values) == sorted(set(values))
+
+
+class IntegrityRecord(_Frozen):
+    """One integrity failure (I1-I9). ``lineage_document_ids`` and ``filenames`` (sorted,
+    unique) are exactly the documents the failure excludes: the whole lineage group for a
+    failure on a candidate version (or on a row that could be one), or only the row itself
+    for a stored document row that can never be a candidate (no active run)."""
+
+    kind: IntegrityKind
+    document_id: str = Field(min_length=1)
+    lineage_document_ids: tuple[str, ...]
+    filenames: tuple[str, ...]
+    item_id: str | None
+    detail: str
+
+    @model_validator(mode="after")
+    def _group(self) -> Self:
+        if not self.lineage_document_ids or not _sorted_unique(self.lineage_document_ids):
+            raise ValueError("lineage_document_ids must be non-empty, sorted and unique")
+        if self.document_id not in self.lineage_document_ids:
+            raise ValueError("document_id must belong to its lineage group")
+        if not _sorted_unique(self.filenames):
+            raise ValueError("filenames must be sorted and unique")
+        return self
+
+    def sort_key(self) -> tuple[tuple[str, ...], str, str, str, str]:
+        return (
+            self.lineage_document_ids,
+            self.document_id,
+            self.kind.value,
+            self.item_id or "",
+            self.detail,
+        )
+
+
+HeaderStatusValue = Literal["header", "no_header", "ambiguous"]
+
+
+class CorpusItem(_Frozen):
+    """One retrieval item of a snapshot.
+
+    * claim: ``item_id`` is the claim id, ``run_id`` its active run, ``span_ids`` the spans
+      of its quote-role evidence in render order ``(position, evidence_id)``;
+    * text_span: ``item_id`` is the span id, which is also its only ``span_ids`` entry;
+    * table_row: ``item_id`` is ``row:<document_id>:<table_ref>:r<table_row>``; ``span_ids``
+      are its cell spans in column order and ``header_span_ids`` the matching header cells
+      (None where there is none). It has no location of its own.
+
+    ``run_id`` is ``""`` for text spans and table rows (C6)."""
+
+    item_kind: ItemKind
+    item_id: str = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    run_id: str
+    content_sha256: str = Field(pattern=_SHA256)
+    text: str
+    span_ids: tuple[str, ...] = Field(min_length=1)
+    header_span_ids: tuple[str | None, ...] = ()
+    header_status: HeaderStatusValue | None = None
+    predicate: str | None = None
+    modality: Modality | None = None
+    subject_entity_id: str | None = None
+    is_head: bool
+
+    @model_validator(mode="after")
+    def _kind_rules(self) -> Self:
+        self.signature_item()  # enforces the C6 run_id rule
+        claim_fields = (self.predicate, self.modality, self.subject_entity_id)
+        if self.item_kind is ItemKind.CLAIM:
+            if self.predicate is None or self.modality is None:
+                raise ValueError("claim items carry their predicate and modality")
+            if self.header_span_ids or self.header_status is not None:
+                raise ValueError("claim items have no table header")
+        else:
+            if any(v is not None for v in claim_fields):
+                raise ValueError(f"{self.item_kind.value} items have no claim fields")
+        if self.item_kind is ItemKind.TEXT_SPAN:
+            if self.span_ids != (self.item_id,):
+                raise ValueError("a text-span item is exactly its own span")
+            if self.header_span_ids or self.header_status is not None:
+                raise ValueError("text-span items have no table header")
+        if self.item_kind is ItemKind.TABLE_ROW:
+            if self.header_status is None:
+                raise ValueError("table-row items record their table's header decision")
+            if len(self.header_span_ids) != len(self.span_ids):
+                raise ValueError("one header entry per cell span")
+        return self
+
+    def key(self) -> tuple[str, str]:
+        return (self.item_kind.value, self.item_id)
+
+    def signature_item(self) -> SignatureItem:
+        return SignatureItem(
+            item_kind=self.item_kind,
+            item_id=self.item_id,
+            document_id=self.document_id,
+            run_id=self.run_id,
+            content_sha256=self.content_sha256,
+        )
+
+    def signature_tuple(self) -> tuple[str, str, str, str, str]:
+        return self.signature_item().as_tuple()
+
+
+class CorpusDiagnostics(_Frozen):
+    """Everything the snapshot did not serve, and why. Nothing is excluded silently."""
+
+    lineage_errors: tuple[LineageError, ...]
+    integrity_errors: tuple[IntegrityRecord, ...]  # ordered by IntegrityRecord.sort_key
+    pending_extraction: tuple[str, ...]  # sorted; parsed versions newer than the head
+    excluded_document_ids: tuple[str, ...]  # sorted; lineage and integrity exclusions
+
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        keys = [r.sort_key() for r in self.integrity_errors]
+        if keys != sorted(keys):
+            raise ValueError("integrity_errors must be in sort_key order")
+        for name in ("pending_extraction", "excluded_document_ids"):
+            if not _sorted_unique(getattr(self, name)):
+                raise ValueError(f"{name} must be sorted and unique")
+        if set(self.pending_extraction) & set(self.excluded_document_ids):
+            raise ValueError("an excluded document cannot be pending extraction")
+        return self
+
+
+class CorpusSnapshot(_Frozen):
+    """A deterministic corpus snapshot built inside one read transaction (ADR-003 D21).
+
+    ``items`` are sorted by ``(item_kind, item_id)`` and unique; ``corpus_signature`` is the
+    C6 signature of exactly those items; every item belongs to a document in ``documents``
+    and agrees with it (head flag, active run). ``timings_ms`` is diagnostic only and is
+    never part of any identity."""
+
+    schema_version: int
+    config: CorpusConfig
+    items: tuple[CorpusItem, ...]
+    documents: dict[str, DocumentRef]
+    corpus_signature: str = Field(pattern=_SHA256)
+    diagnostics: CorpusDiagnostics
+    timings_ms: dict[str, float]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        from veritas.retrieval.canonical import corpus_signature
+
+        keys = [item.key() for item in self.items]
+        if keys != sorted(set(keys)):
+            raise ValueError("items must be sorted by (item_kind, item_id) and unique")
+        if corpus_signature(item.signature_item() for item in self.items) != self.corpus_signature:
+            raise ValueError("corpus_signature does not match the items")
+        for document_id, ref in self.documents.items():
+            if ref.document_id != document_id:
+                raise ValueError(f"documents[{document_id!r}] is {ref.document_id!r}")
+        if set(self.documents) & set(self.diagnostics.excluded_document_ids):
+            raise ValueError("an excluded document cannot appear in documents")
+        for item in self.items:
+            owner = self.documents.get(item.document_id)
+            if owner is None or owner.active_run_id is None:
+                raise ValueError(f"{item.item_id}: document is not a snapshot candidate")
+            if item.is_head is not owner.is_head:
+                raise ValueError(f"{item.item_id}: is_head disagrees with its document")
+            if not owner.is_head and owner.superseded_by is None:
+                raise ValueError(f"{item.item_id}: document is neither head nor superseded")
+            if item.item_kind is ItemKind.CLAIM and item.run_id != owner.active_run_id:
+                raise ValueError(f"{item.item_id}: claim is not from the active run")
+        return self
+
+    @property
+    def signature_tuples(self) -> tuple[tuple[str, str, str, str, str], ...]:
+        return tuple(item.signature_tuple() for item in self.items)
+
+
+class CorpusIntegrityError(RetrievalError):
+    """The corpus cannot be served as checked.
+
+    * Strict mode: one or more integrity checks failed; ``errors`` is the complete,
+      deterministically ordered list.
+    * Any mode: two items share ``(item_kind, item_id)`` (C6: "a duplicate always raises
+      CorpusIntegrityError"); ``duplicate_keys`` lists them (sorted) and ``errors`` is empty.
+      No snapshot, partial or de-duplicated, is ever returned."""
+
+    def __init__(
+        self,
+        errors: tuple[IntegrityRecord, ...],
+        *,
+        duplicate_keys: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        if duplicate_keys:
+            message = f"duplicate (item_kind, item_id) keys: {list(duplicate_keys[:5])}"
+        else:
+            summary = "; ".join(f"{e.kind.value} {e.document_id}" for e in errors[:5])
+            message = f"{len(errors)} integrity error(s): {summary}"
+        super().__init__(message)
+        self.errors = errors
+        self.duplicate_keys = duplicate_keys
