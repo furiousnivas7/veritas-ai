@@ -161,11 +161,16 @@ def migrate(engine: Engine, db_path: Path | None) -> list[str]:
     """Bring the database to SCHEMA_VERSION. Returns a log of applied changes.
     ``db_path`` is the SQLite file (None for in-memory databases: no backup)."""
     raw = engine.raw_connection()
+    saved: tuple[sqlite3.Connection, str | None] | None = None
     try:
         conn = raw.driver_connection
         if not isinstance(conn, sqlite3.Connection):
             raise MigrationError("migrations support SQLite only")
-        conn.isolation_level = None  # explicit BEGIN/COMMIT below
+        # Explicit BEGIN/COMMIT below. This connection goes back to the pool, so its
+        # original transaction mode is restored in ``finally``: left in autocommit,
+        # every later ``sessions.begin()`` that reused it could not roll back.
+        saved = (conn, conn.isolation_level)
+        conn.isolation_level = None
         version = _user_version(conn)
         if version > SCHEMA_VERSION:
             raise MigrationError(
@@ -201,7 +206,13 @@ def migrate(engine: Engine, db_path: Path | None) -> list[str]:
         finally:
             conn.execute("PRAGMA foreign_keys=ON")
     finally:
-        raw.close()
+        try:
+            if saved is not None:
+                # typeshed's setter Literal omits "" (the driver default), which
+                # sqlite3 accepts; the value written back is exactly the one read.
+                saved[0].isolation_level = saved[1]  # type: ignore[assignment]
+        finally:
+            raw.close()
     for line in applied:
         log.info("schema migration", extra={"change": line})
     return applied

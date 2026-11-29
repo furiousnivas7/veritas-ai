@@ -7,9 +7,11 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
 
 import veritas.core.migrations as mig
-from veritas.core.db import make_engine
+from veritas.core.db import make_engine, make_session_factory
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "legacy_v0_m2.sqlite3"
 TABLES = [
@@ -247,3 +249,135 @@ def test_fixture_migrates_all_the_way_to_v3(legacy_db: Path) -> None:
     assert pragma(legacy_db, "SELECT count(*) FROM claims WHERE metadata_json = '[]'") == pragma(
         legacy_db, "SELECT count(*) FROM claims"
     )
+
+
+# ------------------------------------------- pooled connection transaction state
+#
+# migrate() switches its pooled DBAPI connection to autocommit for explicit
+# BEGIN/COMMIT. That connection goes back to the pool and is reused by later
+# sessions, so its original isolation level must be restored on every exit;
+# otherwise ``sessions.begin()`` on it silently commits each statement.
+
+DRIVER_DEFAULT = sqlite3.connect(":memory:").isolation_level  # "" (deferred BEGIN)
+INSERT_DOC = text(
+    "INSERT INTO documents (document_id, filename, format, mime_type, sha256, size_bytes,"
+    " version, status, storage_path, registered_at)"
+    " VALUES (:i, :i, 'pdf', 'x', :h, 1, 1, 'parsed', '/dev/null', '2026-01-01 00:00:00')"
+)
+
+
+def _doc_count(path: Path, doc_id: str) -> int:
+    rows = pragma(path, f"SELECT count(*) FROM documents WHERE document_id = '{doc_id}'")
+    return int(rows[0][0])  # type: ignore[call-overload]
+
+
+def _pooled(engine: Engine) -> sqlite3.Connection:
+    """The DBAPI connection the pool hands out next (single-threaded: the same one)."""
+    raw = engine.raw_connection()
+    try:
+        conn = raw.driver_connection
+        assert isinstance(conn, sqlite3.Connection)
+        return conn
+    finally:
+        raw.close()
+
+
+@pytest.fixture
+def migration_connections(monkeypatch: pytest.MonkeyPatch) -> list[sqlite3.Connection]:
+    """Records the DBAPI connection every migrate() call works on."""
+    seen: list[sqlite3.Connection] = []
+    original = mig._user_version
+
+    def spy(conn: sqlite3.Connection) -> int:
+        seen.append(conn)
+        return original(conn)
+
+    monkeypatch.setattr(mig, "_user_version", spy)
+    return seen
+
+
+@pytest.mark.parametrize("state", ["fresh", "reopened", "migrated_legacy"])
+def test_session_rollback_on_the_connection_migrate_used(
+    tmp_path: Path,
+    legacy_db: Path,
+    migration_connections: list[sqlite3.Connection],
+    state: str,
+) -> None:
+    path = legacy_db if state == "migrated_legacy" else tmp_path / "db.sqlite3"
+    if state == "reopened":
+        make_engine(f"sqlite:///{path}").dispose()  # now at SCHEMA_VERSION: early return
+    engine = make_engine(f"sqlite:///{path}")
+    migrated = migration_connections[-1]
+    sessions = make_session_factory(engine)
+
+    with pytest.raises(RuntimeError, match="abort"), sessions.begin() as s:
+        used = s.connection().connection.driver_connection
+        s.execute(INSERT_DOC, {"i": "DOC-0000000000f1", "h": "f" * 64})
+        raise RuntimeError("abort")
+
+    assert used is migrated  # the session really reused migrate()'s connection
+    assert migrated.isolation_level == DRIVER_DEFAULT
+    assert _doc_count(path, "DOC-0000000000f1") == 0  # rolled back
+
+    with sessions.begin() as s:  # the commit path still works
+        s.execute(INSERT_DOC, {"i": "DOC-0000000000f2", "h": "e" * 64})
+    assert _doc_count(path, "DOC-0000000000f2") == 1
+    engine.dispose()
+
+
+def _broken_v1(conn: sqlite3.Connection, dialect: object) -> list[str]:
+    conn.execute("DELETE FROM claims")
+    raise mig.MigrationError("simulated failure")
+
+
+@pytest.mark.parametrize(
+    "scenario", ["fresh", "current", "migrated", "failed_migration", "future_version"]
+)
+@pytest.mark.parametrize("original", [DRIVER_DEFAULT, None, "IMMEDIATE"])
+def test_migrate_restores_the_original_isolation_level_on_every_exit(
+    tmp_path: Path,
+    legacy_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    original: str | None,
+) -> None:
+    path = tmp_path / "fresh.sqlite3" if scenario == "fresh" else legacy_db
+    if scenario == "current":
+        make_engine(f"sqlite:///{path}").dispose()
+    if scenario == "future_version":
+        con = sqlite3.connect(path)
+        con.execute(f"PRAGMA user_version = {mig.SCHEMA_VERSION + 1}")
+        con.close()
+    if scenario == "failed_migration":
+        monkeypatch.setitem(mig.MIGRATIONS, 1, _broken_v1)
+
+    engine = create_engine(f"sqlite:///{path}", connect_args={"isolation_level": original})
+    conn = _pooled(engine)
+    assert conn.isolation_level == original
+
+    if scenario in ("failed_migration", "future_version"):
+        with pytest.raises(mig.MigrationError):
+            mig.migrate(engine, path)
+    else:
+        mig.migrate(engine, path)
+
+    after = _pooled(engine)
+    assert after is conn
+    assert after.isolation_level == original
+    assert not after.in_transaction
+    engine.dispose()
+
+
+def test_failed_migration_still_rolls_back_and_restores_state(
+    legacy_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = snapshot(legacy_db)
+    monkeypatch.setitem(mig.MIGRATIONS, 1, _broken_v1)
+    engine = create_engine(f"sqlite:///{legacy_db}")
+    conn = _pooled(engine)
+    with pytest.raises(mig.MigrationError, match="simulated failure"):
+        mig.migrate(engine, legacy_db)
+    assert snapshot(legacy_db) == before  # existing rollback behaviour unchanged
+    assert pragma(legacy_db, "PRAGMA user_version") == [(0,)]
+    assert _pooled(engine) is conn and conn.isolation_level == DRIVER_DEFAULT
+    engine.dispose()
