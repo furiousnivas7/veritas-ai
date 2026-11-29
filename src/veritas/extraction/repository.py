@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from decimal import Decimal
 from typing import Any
 
@@ -236,17 +237,50 @@ def save_run(sessions: sessionmaker[Session], run: ExtractionRun) -> None:
             )
 
 
-def latest_run_id(sessions: sessionmaker[Session], document_id: str) -> str | None:
+ACTIVE_RUN_STATUSES = ("completed", "partial")
+# Below SQLite's historical 999 bound-parameter limit, with room for the status values.
+_ID_CHUNK = 500
+
+
+def active_run_ids(
+    sessions: sessionmaker[Session], document_ids: Iterable[str] | None = None
+) -> dict[str, str]:
+    """The active extraction run of each document: its latest ``completed`` or ``partial``
+    run, ordered by ``started_at DESC, run_id DESC``. ``failed`` runs are never active, and
+    a newer partial run replaces an older completed one.
+
+    ``run_id DESC`` only breaks ties between runs with identical ``started_at``; their order
+    was previously undefined. ``document_ids=None`` covers every document; documents without
+    an eligible run are absent from the result. This is the single definition of "active run".
+    """
+    if document_ids is None:
+        chunks: list[list[str] | None] = [None]
+    else:
+        ids = sorted(set(document_ids))
+        if not ids:
+            return {}
+        chunks = [ids[i : i + _ID_CHUNK] for i in range(0, len(ids), _ID_CHUNK)]
+    active: dict[str, str] = {}
     with sessions() as s:
-        return s.scalar(
-            select(ExtractionRunRow.run_id)
-            .where(
-                ExtractionRunRow.document_id == document_id,
-                ExtractionRunRow.status.in_(("completed", "partial")),
+        for chunk in chunks:
+            query = (
+                select(ExtractionRunRow.document_id, ExtractionRunRow.run_id)
+                .where(ExtractionRunRow.status.in_(ACTIVE_RUN_STATUSES))
+                .order_by(
+                    ExtractionRunRow.document_id,
+                    ExtractionRunRow.started_at.desc(),
+                    ExtractionRunRow.run_id.desc(),
+                )
             )
-            .order_by(ExtractionRunRow.started_at.desc())
-            .limit(1)
-        )
+            if chunk is not None:
+                query = query.where(ExtractionRunRow.document_id.in_(chunk))
+            for document_id, run_id in s.execute(query):
+                active.setdefault(document_id, run_id)  # first row per document wins
+    return dict(sorted(active.items()))
+
+
+def latest_run_id(sessions: sessionmaker[Session], document_id: str) -> str | None:
+    return active_run_ids(sessions, [document_id]).get(document_id)
 
 
 def load_claims(
